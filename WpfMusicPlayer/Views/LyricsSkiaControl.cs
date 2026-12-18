@@ -15,27 +15,27 @@ using WpfMusicPlayer.ViewModels;
 
 namespace WpfMusicPlayer.Views;
 
-public sealed class LyricsD2DControl : Grid
+public sealed class LyricsSkiaControl : Grid
 {
     public static readonly DependencyProperty VerticalOffsetProperty =
         DependencyProperty.Register(
             nameof(VerticalOffset),
             typeof(double),
-            typeof(LyricsD2DControl),
+            typeof(LyricsSkiaControl),
             new PropertyMetadata(0.0, OnVerticalOffsetChanged));
 
     public static readonly DependencyProperty ScrollBarStyleProperty =
         DependencyProperty.Register(
             nameof(ScrollBarStyle),
             typeof(Style),
-            typeof(LyricsD2DControl),
+            typeof(LyricsSkiaControl),
             new PropertyMetadata(null, OnScrollBarStyleChanged));
 
     public static readonly DependencyProperty LineContextMenuProperty =
         DependencyProperty.Register(
             nameof(LineContextMenu),
             typeof(ContextMenu),
-            typeof(LyricsD2DControl));
+            typeof(LyricsSkiaControl));
 
     private static readonly SKColor LyricNormal = new(0xDD, 0xDD, 0xDD, 0x88);
     private static readonly SKColor LyricHighlight = SKColors.White;
@@ -75,6 +75,8 @@ public sealed class LyricsD2DControl : Grid
     private double _offsetAtPointerDown;
     private int _pendingAnchorIndex = -1;
     private bool _autoScrollEnabled = true;
+    private bool _snapNextAnchor = true;
+    public TimeSpan AutoFollowIdleThreshold { get; set; } = LyricsLayoutEngine.AutoFollowIdleThreshold;
     private DateTime _lastUserScrollUtc = DateTime.MinValue;
     private int _hoverIndex = -1;
     private int _hoverPaintIndex = -1;
@@ -109,7 +111,7 @@ public sealed class LyricsD2DControl : Grid
     private bool _cachedShowRomanji;
     private bool _metricsCacheDirty = true;
 
-    public LyricsD2DControl()
+    public LyricsSkiaControl()
     {
         Background = Brushes.Transparent;
         ClipToBounds = true;
@@ -151,28 +153,30 @@ public sealed class LyricsD2DControl : Grid
     /// </summary>
     public void ScrollLyricToCenter(int index)
     {
-        if (!_autoScrollEnabled)
-        {
-            if (!LyricsLayoutEngine.ShouldResumeAutoFollow(
-                    true, DateTime.UtcNow - _lastUserScrollUtc))
-            {
-                _pendingAnchorIndex = index;
-                return;
-            }
-
-            _autoScrollEnabled = true;
-        }
+        if (!_autoScrollEnabled || index < 0)
+            return;
 
         _pendingAnchorIndex = index;
+        if (_renderer is null || ActualWidth <= 0 || ActualHeight <= 0)
+            return;
         EnsureLayout();
-        if (_lineHeights.Length == 0 || index < 0 || index >= _lineHeights.Length)
+        if (index >= _lineHeights.Length)
             return;
 
         var target = LyricsLayoutEngine.ComputeAnchorOffset(
             _lineTops[index],
             ActualHeight,
             _contentHeight);
-        StartStaggeredScrollTo(target, index);
+        if (_snapNextAnchor)
+        {
+            VerticalOffset = target;
+            _snapNextAnchor = false;
+            _dirty = true;
+        }
+        else
+        {
+            StartStaggeredScrollTo(target, index);
+        }
         _pendingAnchorIndex = -1;
     }
 
@@ -196,11 +200,11 @@ public sealed class LyricsD2DControl : Grid
             if (!_isDragging && Math.Abs(dy) >= 6)
             {
                 _isDragging = true;
-                SuspendAutoScroll();
             }
 
             if (_isDragging)
             {
+                SuspendAutoScroll();
                 VerticalOffset = LyricsLayoutEngine.ClampOffset(
                     _offsetAtPointerDown - dy,
                     ActualHeight,
@@ -237,6 +241,8 @@ public sealed class LyricsD2DControl : Grid
         if (_pointerDown)
         {
             var dragged = _isDragging;
+            if (dragged)
+                _lastUserScrollUtc = DateTime.UtcNow;
             _pointerDown = false;
             _isDragging = false;
             if (IsMouseCaptured)
@@ -293,6 +299,7 @@ public sealed class LyricsD2DControl : Grid
         StartRendering();
         _layoutDirty = true;
         _dirty = true;
+        ScrollLyricToCenter(_viewModel?.ScrollAnchorIndex ?? -1);
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -328,9 +335,11 @@ public sealed class LyricsD2DControl : Grid
 
         DetachViewModel();
         _viewModel = vm;
+        ResetViewport();
         if (vm is null)
             return;
 
+        vm.LyricsReset += ReturnToOrigin;
         vm.PropertyChanged += OnViewModelPropertyChanged;
         vm.Lyrics.CollectionChanged += OnLyricsCollectionChanged;
         foreach (var line in vm.Lyrics)
@@ -343,6 +352,7 @@ public sealed class LyricsD2DControl : Grid
         if (_viewModel is null)
             return;
 
+        _viewModel.LyricsReset -= ReturnToOrigin;
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _viewModel.Lyrics.CollectionChanged -= OnLyricsCollectionChanged;
         foreach (var line in _viewModel.Lyrics)
@@ -361,8 +371,18 @@ public sealed class LyricsD2DControl : Grid
             return;
         }
 
-        if (e.PropertyName == nameof(LyricsViewModel.CurrentLyricIndex))
+        if (e.PropertyName == nameof(LyricsViewModel.CurrentLyricIndex) && _viewModel is { } vm)
+        {
             _dirty = true;
+            // Only a real lyric change can resume follow, not a pre-scroll or relayout.
+            if (vm.CurrentLyricIndex >= 0 && !_isDragging && !_scrollBar.IsMouseCaptureWithin
+                && LyricsLayoutEngine.ShouldResumeAutoFollow(!_autoScrollEnabled,
+                    DateTime.UtcNow - _lastUserScrollUtc, AutoFollowIdleThreshold))
+            {
+                _autoScrollEnabled = true;
+                ScrollLyricToCenter(vm.ScrollAnchorIndex);
+            }
+        }
     }
 
     private void OnLyricsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -387,6 +407,7 @@ public sealed class LyricsD2DControl : Grid
 
         if (e.Action == NotifyCollectionChangedAction.Reset && _viewModel is not null)
         {
+            ResetViewport();
             foreach (var line in _viewModel.Lyrics)
                 line.PropertyChanged += OnLyricLinePropertyChanged;
         }
@@ -403,6 +424,26 @@ public sealed class LyricsD2DControl : Grid
         // lines share one font size, so layout metrics never change here.
         if (e.PropertyName is nameof(LyricLineViewModel.Progress) or nameof(LyricLineViewModel.IsHighlighted))
             _dirty = true;
+    }
+
+    private void ReturnToOrigin()
+    {
+        ResetViewport();
+        _snapNextAnchor = false;
+    }
+
+    private void ResetViewport()
+    {
+        CancelStagger();
+        _pendingAnchorIndex = -1;
+        _autoScrollEnabled = true;
+        _snapNextAnchor = true;
+        _hoverIndex = _hoverPaintIndex = -1;
+        _hoverAlpha = 0;
+        _karaokeLineIndex = -1;
+        VerticalOffset = 0;
+        _dirty = true;
+        _skElement.InvalidateVisual();
     }
 
     private void ResetLineState()
@@ -847,6 +888,8 @@ public sealed class LyricsD2DControl : Grid
     private void SuspendAutoScroll()
     {
         _autoScrollEnabled = false;
+        _snapNextAnchor = false;
+        _pendingAnchorIndex = -1;
         _lastUserScrollUtc = DateTime.UtcNow;
         CancelStagger();
     }
@@ -920,7 +963,7 @@ public sealed class LyricsD2DControl : Grid
 
     private static void OnVerticalOffsetChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        var control = (LyricsD2DControl)d;
+        var control = (LyricsSkiaControl)d;
         var clamped = LyricsLayoutEngine.ClampOffset((double)e.NewValue, control.ActualHeight, control._contentHeight);
         if (Math.Abs(clamped - (double)e.NewValue) > 0.01)
         {
@@ -934,6 +977,6 @@ public sealed class LyricsD2DControl : Grid
 
     private static void OnScrollBarStyleChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        ((LyricsD2DControl)d)._scrollBar.Style = e.NewValue as Style;
+        ((LyricsSkiaControl)d)._scrollBar.Style = e.NewValue as Style;
     }
 }

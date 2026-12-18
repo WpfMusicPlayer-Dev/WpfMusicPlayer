@@ -111,11 +111,23 @@ public sealed class LyricsLayoutEngineTest
     }
 
     [TestMethod]
+    [DataRow(3000, true, 3500)]
+    [DataRow(3500, true, 3500)]
+    [DataRow(3800, true, 3800)]
+    [DataRow(4200, true, 4200)]
+    [DataRow(4000, false, 3500)]
+    public void ScrollStartMilliseconds_RespectsControllerTiming(int end, bool controlled, int expected)
+    {
+        Assert.AreEqual((double)expected, LyricsLayoutEngine.ScrollStartMilliseconds(end, 4000, controlled));
+    }
+
+    [TestMethod]
     public void ShouldResumeAutoFollow_WaitsForIdleThenLyricChange()
     {
         Assert.IsFalse(LyricsLayoutEngine.ShouldResumeAutoFollow(followSuspended: false, TimeSpan.FromSeconds(20)));
-        Assert.IsFalse(LyricsLayoutEngine.ShouldResumeAutoFollow(followSuspended: true, TimeSpan.FromSeconds(9)));
-        Assert.IsTrue(LyricsLayoutEngine.ShouldResumeAutoFollow(followSuspended: true, TimeSpan.FromSeconds(10)));
+        Assert.IsFalse(LyricsLayoutEngine.ShouldResumeAutoFollow(true, TimeSpan.FromMilliseconds(1999)));
+        Assert.IsTrue(LyricsLayoutEngine.ShouldResumeAutoFollow(true, TimeSpan.FromSeconds(2)));
+        Assert.IsFalse(LyricsLayoutEngine.ShouldResumeAutoFollow(true, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3)));
     }
 
     [TestMethod]

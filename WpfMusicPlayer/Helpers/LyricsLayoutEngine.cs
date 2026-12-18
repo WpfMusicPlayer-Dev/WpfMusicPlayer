@@ -22,10 +22,17 @@ public static class LyricsLayoutEngine
     // Fraction of the viewport height where the active line's top edge rests while
     // auto-following, so upcoming lines stay visible below it.
     public const double ActiveLineAnchorRatio = 0.2;
-    public static readonly TimeSpan AutoFollowIdleThreshold = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan AutoFollowIdleThreshold = TimeSpan.FromSeconds(2);
 
-    public static bool ShouldResumeAutoFollow(bool followSuspended, TimeSpan idleDuration) =>
-        followSuspended && idleDuration >= AutoFollowIdleThreshold;
+    public static double ScrollStartMilliseconds(int currentEndMs, int nextStartMs, bool hasControllerNodes)
+    {
+        var earlyStart = nextStartMs - ScrollAnimationMilliseconds;
+        return hasControllerNodes ? Math.Max(currentEndMs, earlyStart) : earlyStart;
+    }
+
+    public static bool ShouldResumeAutoFollow(bool followSuspended, TimeSpan idleDuration,
+        TimeSpan? idleThreshold = null) =>
+        followSuspended && idleDuration >= (idleThreshold ?? AutoFollowIdleThreshold);
 
     public static float EaseInOutCubic(float t)
     {

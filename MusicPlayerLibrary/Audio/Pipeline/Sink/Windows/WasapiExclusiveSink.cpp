@@ -7,6 +7,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Windows.h>
 #include <audioclient.h>
 #include <mmreg.h>
@@ -45,6 +48,9 @@ namespace
 {
 	constexpr REFERENCE_TIME FallbackDevicePeriod = 100'000; // 10 ms
 	constexpr auto CommandWaitTimeout = std::chrono::seconds(5);
+    constexpr std::uint64_t PreferredSubmitMilliseconds = 50;
+    constexpr auto RenderStallRecoveryTimeout = std::chrono::seconds(2);
+    constexpr auto RenderGapLogInterval = std::chrono::seconds(1);
 }
 
 struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
@@ -100,22 +106,31 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 	UniqueHandle render_event;
 	UniqueHandle command_event;
 	std::uint32_t buffer_frame_count = 0;
+    std::uint32_t preferred_submit_frame_count = 0;
 	std::uint32_t block_align = 0;
 	std::uint64_t clock_frequency = 0;
 	std::uint64_t clock_origin_position = 0;
 	bool clock_origin_valid = false;
 	WasapiClockHealthMonitor clock_health_monitor;
 	DWORD render_wait_timeout_milliseconds = 50;
+    std::chrono::steady_clock::duration render_period{};
 	std::uint32_t consecutive_render_timeouts = 0;
 	std::uint32_t consecutive_buffer_errors = 0;
 	std::uint32_t consecutive_media_underruns = 0;
+    
+	std::uint32_t media_underrun_total = 0;
+	std::chrono::steady_clock::time_point last_render_gap_log_time{};
+	bool has_render_gap_log_time = false;
+	std::uint32_t pending_render_gaps = 0;
+	std::uint32_t pending_render_gap_periods = 0;
+	std::atomic_bool render_active{false};
 	std::uint64_t recovery_count = 0;
 	std::chrono::steady_clock::time_point last_render_service_time{};
 	bool has_render_service_time = false;
 
 	std::mutex lifecycle_mutex;
 	mutable std::mutex state_mutex;
-	std::condition_variable stream_end_cv;
+	std::condition_variable state_cv;
 	std::deque<QueuedBlock> queue;
 	std::deque<ClockRun> clock_runs;
 	StreamPhase phase = StreamPhase::idle;
@@ -130,6 +145,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 	std::uint64_t consumed_device_frames = 0;
 	std::uint64_t drain_target_device_frames = 0;
 	bool drain_output_finished = false;
+    std::uint64_t queue_sequence = 0;
 
 	mutable std::mutex effect_mutex;
 	AudioDsp::EqualizerSettings equalizer_settings;
@@ -317,6 +333,13 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 		if (FAILED(result) || frame_count == 0)
 			return FAILED(result) ? result : E_FAIL;
 		buffer_frame_count = frame_count;
+        render_period =
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::nanoseconds(
+                    static_cast<std::int64_t>(buffer_frame_count) *
+                    10'0000'0000 / output_format.sample_rate
+                )
+            );
 		const auto buffer_duration_milliseconds =
 			(static_cast<std::uint64_t>(buffer_frame_count) * 1'000u +
 				static_cast<std::uint64_t>(output_format.sample_rate) - 1u) /
@@ -325,6 +348,19 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 			buffer_duration_milliseconds * 4u,
 			std::uint64_t{20},
 			std::uint64_t{250}));
+		
+        const auto preferred_minimum_frames = std::max(
+            static_cast<std::uint64_t>(buffer_frame_count),
+            (static_cast<std::uint64_t>(output_format.sample_rate) *
+                 PreferredSubmitMilliseconds +
+             999u) /
+                1000u
+        );
+        const auto preferred_periods =
+            (preferred_minimum_frames + buffer_frame_count - 1u) /
+            buffer_frame_count;
+        preferred_submit_frame_count =
+            SaturateToUint32(preferred_periods * buffer_frame_count);
 
 		result = audio_client->GetService(
 			__uuidof(IAudioRenderClient),
@@ -468,6 +504,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 			const DWORD wait_timeout = started.load(std::memory_order_acquire)
 				? render_wait_timeout_milliseconds
 				: INFINITE;
+		    render_active.store(false, std::memory_order_release);
 			const DWORD wait_result = WaitForMultipleObjects(
 				static_cast<DWORD>(wait_handles.size()),
 				wait_handles.data(),
@@ -522,6 +559,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 			(void)audio_client->Stop();
 			(void)audio_client->Reset();
 		}
+	    render_active.store(false, std::memory_order_release);
 		ReleaseAudioClientResources();
 	}
 
@@ -681,6 +719,8 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 		}
 		return result;
 	}
+	
+	void AdvanceQueueSequenceLocked() noexcept { ++queue_sequence; }
 
 	void HandleRenderFailure(const HRESULT result) noexcept
 	{
@@ -700,7 +740,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 			error_code = HResultCode(result);
 			phase = StreamPhase::error;
 		}
-		stream_end_cv.notify_all();
+		state_cv.notify_all();
 	}
 
 	[[nodiscard]] HRESULT ReadPresentedDeviceFrames(
@@ -762,7 +802,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 	{
 		consumed_device_frames = (std::max)(
 			consumed_device_frames,
-			(std::min)(presented_device_frames, total_device_frames_written));
+			std::min(presented_device_frames, total_device_frames_written));
 		const auto remaining_frames = total_device_frames_written -
 			consumed_device_frames;
 		last_padding = SaturateToUint32(remaining_frames);
@@ -805,6 +845,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 		presented_media_frames = submitted_media_frames;
 		completed_generation = generation;
 		phase = StreamPhase::ended;
+		AdvanceQueueSequenceLocked();
 		return true;
 	}
 
@@ -907,12 +948,65 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 		return false;
 	}
 
-	[[nodiscard]] HRESULT RenderEventBuffer() noexcept
+    [[nodiscard]] std::uint32_t CountMissedRenderPeriods(
+        const std::chrono::steady_clock::duration gap
+    ) const noexcept {
+        if (render_period <= std::chrono::steady_clock::duration::zero())
+            return 0;
+        const auto periods = (gap + render_period / 4) / render_period;
+        return periods >= 2
+                   ? SaturateToUint32(static_cast<std::uint64_t>(periods - 1))
+                   : 0;
+    }
+
+    void ReportRenderGap(
+        const std::chrono::steady_clock::time_point service_time,
+        const std::chrono::steady_clock::duration gap,
+        const std::uint32_t missed_periods
+    ) noexcept {
+        if (has_render_gap_log_time &&
+            service_time - last_render_gap_log_time < RenderGapLogInterval) {
+            pending_render_gaps = SaturateToUint32(
+                static_cast<std::uint64_t>(pending_render_gaps) + 1u
+            );
+            pending_render_gap_periods = SaturateToUint32(
+                static_cast<std::uint64_t>(pending_render_gap_periods) +
+                missed_periods
+            );
+            return;
+        }
+        NATIVE_TRACE(
+            "warn: WASAPI render service gap: %lld ms, %u period(s) missed\n",
+            std::chrono::duration_cast<std::chrono::milliseconds>(gap).count(),
+            missed_periods
+        );
+        last_render_gap_log_time = service_time;
+        has_render_gap_log_time = true;
+    }
+
+    void FlushPendingRenderGaps(
+        const std::chrono::steady_clock::time_point service_time
+    ) noexcept {
+        if (pending_render_gaps == 0 ||
+            service_time - last_render_gap_log_time < RenderGapLogInterval) {
+            return;
+        }
+        NATIVE_TRACE(
+            "warn: WASAPI render service gaps: %u more, %u period(s) missed\n",
+            pending_render_gaps, pending_render_gap_periods
+        );
+        pending_render_gaps = 0;
+        pending_render_gap_periods = 0;
+        last_render_gap_log_time = service_time;
+    }
+
+    [[nodiscard]] HRESULT RenderEventBuffer() noexcept
 	{
 		const auto service_time = std::chrono::steady_clock::now();
-		const bool render_service_late = has_render_service_time &&
-			service_time - last_render_service_time >
-				std::chrono::milliseconds(render_wait_timeout_milliseconds);
+		const auto service_gap = has_render_service_time
+				? service_time - last_render_service_time
+				: std::chrono::steady_clock::duration::zero();
+		const auto missed_periods = CountMissedRenderPeriods(service_gap);
 		last_render_service_time = service_time;
 		has_render_service_time = true;
 
@@ -926,42 +1020,44 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 		if (FAILED(result))
 			return result;
 		consecutive_render_timeouts = 0;
+		if (missed_periods != 0)
+			clock_health_monitor.Reset();
 		const bool clock_rate_unhealthy = SUCCEEDED(result) &&
 			clock_health_monitor.Observe(
 				device_position, clock_frequency, qpc_position_100ns);
 
-		bool completed = false;
+		bool completed;
 		{
 			std::lock_guard state_lock(state_mutex);
+            if (missed_periods != 0) {
+                media_underrun_total = SaturateToUint32(
+                    static_cast<std::uint64_t>(media_underrun_total) +
+                    missed_periods
+                );
+            }			
 			// An exclusive event-driven stream ping-pongs two endpoint buffers.
 			// The hardware clock, rather than padding or event count, determines
 			// which media frames have actually reached the endpoint.
 			UpdatePlaybackClockLocked(presented_device_frames);
 			completed = CompleteIfDrainedLocked();
-		}
+			}
 		if (completed)
 		{
 			result = StopClient();
-			stream_end_cv.notify_all();
+			state_cv.notify_all();
 			return result;
-		}
-		if (render_service_late || clock_rate_unhealthy)
-		{
-			if (render_service_late)
-			{
-				NATIVE_TRACE(
-					"warn: WASAPI render service missed its %lu ms deadline\n",
-					static_cast<unsigned long>(render_wait_timeout_milliseconds));
-			}
-			return RecoverClient(render_service_late
-				? "late render service"
-				: "device clock rate drift");
-		}
-		return RenderWholeBuffer();
-	}
+        }
+        if (clock_rate_unhealthy)
+            return RecoverClient("device clock rate drift");
+        result = RenderWholeBuffer();
+        if (missed_periods != 0)
+            ReportRenderGap(service_time, service_gap, missed_periods);
+        else
+            FlushPendingRenderGaps(service_time);
+        return result;
+    }
 
-	[[nodiscard]] HRESULT HandleRenderWatchdogTimeout() noexcept
-	{
+    [[nodiscard]] HRESULT HandleRenderWatchdogTimeout() noexcept {
 		std::uint64_t presented_device_frames = 0;
 		std::uint64_t device_position = 0;
 		std::uint64_t qpc_position_100ns = 0;
@@ -971,11 +1067,8 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 			qpc_position_100ns);
 		if (FAILED(result))
 			return result;
-		const bool clock_rate_unhealthy = SUCCEEDED(result) &&
-			clock_health_monitor.Observe(
-				device_position, clock_frequency, qpc_position_100ns);
 
-		bool completed = false;
+		bool completed;
 		{
 			std::lock_guard state_lock(state_mutex);
 			UpdatePlaybackClockLocked(presented_device_frames);
@@ -984,20 +1077,29 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 		if (completed)
 		{
 			result = StopClient();
-			stream_end_cv.notify_all();
+			state_cv.notify_all();
 			return result;
 		}
 
-		++consecutive_render_timeouts;
-		NATIVE_TRACE(
-			"warn: WASAPI render event watchdog timed out (%u consecutive)\n",
-			consecutive_render_timeouts);
-		if (clock_rate_unhealthy || consecutive_render_timeouts >= 2)
-		{
-			return RecoverClient(clock_rate_unhealthy
-				? "device clock rate drift during render timeout"
-				: "render event timeout");
-		}
+        if (consecutive_render_timeouts !=
+            (std::numeric_limits<std::uint32_t>::max)()) 
+        {
+        	++consecutive_render_timeouts;
+        }
+        if ((consecutive_render_timeouts & 
+        	consecutive_render_timeouts - 1) ==
+            0) 
+        {
+			NATIVE_TRACE(
+                "warn: WASAPI render event watchdog timed out (%u consecutive)\n",
+                consecutive_render_timeouts
+            );
+        }
+        if (has_render_service_time &&
+            std::chrono::steady_clock::now() - last_render_service_time >=
+                RenderStallRecoveryTimeout) {
+            return RecoverClient("render event stall");
+        }
 		return S_OK;
 	}
 
@@ -1024,7 +1126,12 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 				{
 					++consecutive_media_underruns;
 				}
-			}
+                if (media_underrun_total !=
+                    (std::numeric_limits<std::uint32_t>::max)())
+                {
+                    ++media_underrun_total;
+                }
+            } 
 			else
 			{
 				consecutive_media_underruns = 0;
@@ -1200,9 +1307,11 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 				}
 				phase = StreamPhase::eos_queued;
 			}
+            AdvanceQueueSequenceLocked();
 		}
+        state_cv.notify_all();
 		return S_OK;
-	}
+    }
 
 	[[nodiscard]] HRESULT RecoverClient(const char* reason) noexcept
 	{
@@ -1217,7 +1326,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 				media_frames_written, submitted_media_frames);
 			if (written_media_frames > presented_media_frames)
 				skipped_media_frames = written_media_frames - presented_media_frames;
-			presented_media_frames = (std::max)(
+			presented_media_frames = std::max(
 				presented_media_frames, written_media_frames);
 			clock_runs.clear();
 			last_padding = 0;
@@ -1225,7 +1334,9 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 			consumed_device_frames = 0;
 			drain_target_device_frames = 0;
 			drain_output_finished = false;
+        	AdvanceQueueSequenceLocked();
 		}
+        state_cv.notify_all();
 		{
 			std::lock_guard effect_lock(effect_mutex);
 			PublishEffectSnapshotLocked(true);
@@ -1285,7 +1396,7 @@ struct MusicPlayerLibrary::WasapiExclusiveSink::Impl final
 				phase = StreamPhase::aborted;
 			}
 		}
-		stream_end_cv.notify_all();
+		state_cv.notify_all();
 		return SUCCEEDED(result);
 	}
 
@@ -1470,8 +1581,8 @@ MusicPlayerLibrary::WasapiExclusiveSink::GetState() const noexcept
 		return result;
 
 	const auto queued_frames = impl_->submitted_media_frames >=
-		impl_->presented_media_frames
-		? impl_->submitted_media_frames - impl_->presented_media_frames
+		impl_->media_frames_written
+		? impl_->submitted_media_frames - impl_->media_frames_written
 		: 0;
 	result.queued_frames = queued_frames;
 	const bool has_device_media = std::any_of(
@@ -1504,7 +1615,7 @@ bool MusicPlayerLibrary::WasapiExclusiveSink::WaitForStreamEnd(
 		};
 	if (timeout <= std::chrono::milliseconds::zero())
 		return predicate();
-	if (!impl_->stream_end_cv.wait_for(state_lock, timeout, predicate))
+	if (!impl_->state_cv.wait_for(state_lock, timeout, predicate))
 		return false;
 	return impl_->generation == expected_generation;
 }

@@ -145,14 +145,14 @@
     </UserControl.Resources>
 
     <Grid>
-        <local:LyricsD2DControl x:Name="LyricsCanvas"
+        <local:LyricsSkiaControl x:Name="LyricsCanvas"
                                 Tag="{Binding}"
                                 ScrollBarStyle="{StaticResource LyricsScrollBarStyle}"
                                 LineContextMenu="{StaticResource LyricLineContextMenu}">
-            <local:LyricsD2DControl.RenderTransform>
+            <local:LyricsSkiaControl.RenderTransform>
                 <TranslateTransform x:Name="LyricsTranslateTransform"/>
-            </local:LyricsD2DControl.RenderTransform>
-            <local:LyricsD2DControl.ContextMenu>
+            </local:LyricsSkiaControl.RenderTransform>
+            <local:LyricsSkiaControl.ContextMenu>
                 <ContextMenu>
                     <ContextMenu.Template>
                         <ControlTemplate TargetType="ContextMenu">
@@ -207,8 +207,8 @@
                         </MenuItem.Icon>
                     </MenuItem>
                 </ContextMenu>
-            </local:LyricsD2DControl.ContextMenu>
-        </local:LyricsD2DControl>
+            </local:LyricsSkiaControl.ContextMenu>
+        </local:LyricsSkiaControl>
 
         <StackPanel Orientation="{Binding ButtonOrientation, RelativeSource={RelativeSource AncestorType=local:LyricsView}}"
                     VerticalAlignment="Bottom" HorizontalAlignment="Right"
