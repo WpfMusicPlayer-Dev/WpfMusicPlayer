@@ -30,7 +30,8 @@ namespace MusicPlayerLibrary
 	public:
 		explicit WasapiExclusiveSink(
 			const AudioOutputFormat& requested = {},
-			std::shared_ptr<WasapiExclusiveOutputDevice> device = nullptr);
+			std::shared_ptr<WasapiExclusiveOutputDevice> device = nullptr
+		);
 		~WasapiExclusiveSink() override;
 
 		WasapiExclusiveSink(const WasapiExclusiveSink&) = delete;

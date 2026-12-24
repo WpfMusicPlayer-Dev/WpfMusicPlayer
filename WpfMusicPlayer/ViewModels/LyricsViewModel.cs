@@ -47,6 +47,9 @@ public partial class LyricsViewModel(
 
     private readonly List<LyricState> _lyricStates = [];
 
+    private double[] _scrollStartTimes = [];
+
+    public event Action? LyricsReset;
     public event Action<float>? SeekRequested;
     public event Action<string, int>? UpdateCurrentLyricRequested;
     public event Action<int>? UpdateCurrentLyricOffsetRequested;
@@ -62,6 +65,10 @@ public partial class LyricsViewModel(
 
     [ObservableProperty]
     public partial int CurrentLyricIndex { get; private set; } = -1;
+
+    // The viewport can move before the playing line (and its karaoke highlight) changes.
+    [ObservableProperty]
+    public partial int ScrollAnchorIndex { get; private set; } = -1;
 
     public LyricLineViewModel CurrentLyric
     {
@@ -132,12 +139,17 @@ public partial class LyricsViewModel(
 
     public void UpdateLyricProgress(double time)
     {
+        var rewoundToStart = time <= 0 && _lastPlaybackTimeSec > 0;
         _lastPlaybackTimeSec = time;
         if (_lyricStates.Count == 0) return;
 
         var currentTimeMs = (int)Math.Round(time * 1000);
         var rawTimeMs = currentTimeMs - _currentLyricOffsetMs;
         var newIndex = GetLyricIndexAtRawTime(rawTimeMs);
+        var anchor = GetScrollAnchor(rawTimeMs);
+        if (rewoundToStart || (anchor == 0 && ScrollAnchorIndex > 0))
+            LyricsReset?.Invoke();
+        ScrollAnchorIndex = anchor;
 
         if (newIndex != CurrentLyricIndex && newIndex >= 0 && newIndex < Lyrics.Count)
         {
@@ -166,6 +178,8 @@ public partial class LyricsViewModel(
             Lyrics[CurrentLyricIndex].IsHighlighted = false;
             Lyrics[CurrentLyricIndex].Progress = 0;
         }
+        LyricsReset?.Invoke();
+        ScrollAnchorIndex = 0;
         CurrentLyricIndex = 0;
         Lyrics[CurrentLyricIndex].IsHighlighted = true;
         Lyrics[CurrentLyricIndex].Progress = 0;
@@ -256,6 +270,8 @@ public partial class LyricsViewModel(
 
     partial void OnCurrentLyricIndexChanged(int value)
     {
+        if (value < 0)
+            ScrollAnchorIndex = -1;
         OnPropertyChanged(nameof(CurrentLyric));
     }
 
@@ -308,6 +324,15 @@ public partial class LyricsViewModel(
         }
 
         _lyricStates.AddRange(BuildLyricStates(intermediateLyric));
+        _scrollStartTimes = new double[Math.Max(0, _lyricStates.Count - 1)];
+        for (var i = 0; i < _scrollStartTimes.Length; i++)
+        {
+            var line = _lyricStates[i];
+            var start = LyricsLayoutEngine.ScrollStartMilliseconds(line.RawEndTimeMs,
+                _lyricStates[i + 1].RawStartTimeMs, line.ViewModel.IsProgressEnabled);
+            // Overlapping lines must not let a later transition bypass an earlier one.
+            _scrollStartTimes[i] = i == 0 ? start : Math.Max(start, _scrollStartTimes[i - 1]);
+        }
         HasTranslationAvailable = _lyricStates.Any(state => state.ViewModel.HasTranslation);
         HasRomanjiAvailable = _lyricStates.Any(state => state.ViewModel.HasRomanji);
 
@@ -643,6 +668,21 @@ public partial class LyricsViewModel(
         {
             state.ViewModel.UpdateTimeMs(state.RawStartTimeMs + _currentLyricOffsetMs);
         }
+    }
+
+    private int GetScrollAnchor(int rawTimeMs)
+    {
+        var left = 0;
+        var right = _scrollStartTimes.Length;
+        while (left < right)
+        {
+            var mid = left + (right - left) / 2;
+            if (_scrollStartTimes[mid] <= rawTimeMs)
+                left = mid + 1;
+            else
+                right = mid;
+        }
+        return left;
     }
 
     private int GetLyricIndexAtRawTime(int rawTimeMs)

@@ -260,20 +260,21 @@ namespace WpfMusicPlayer
 
         private void LyricsPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
-            var index = ViewModel.Lyrics.CurrentLyricIndex;
+            var index = ViewModel.Lyrics.ScrollAnchorIndex;
             if (index < 0) return;
             if (e.PropertyName is nameof(LyricsViewModel.IsTranslationVisible)
                                  or nameof(LyricsViewModel.IsRomanjiVisible))
             {
                 Dispatcher.BeginInvoke(delegate
                 {
-                    if (ViewModel.Lyrics.CurrentLyricIndex < 0) return;
-                    ScrollLyricToCenter(_isPortrait ? PortraitLyricsView : LandscapeLyricsView, index);
+                    var anchor = ViewModel.Lyrics.ScrollAnchorIndex;
+                    if (anchor < 0) return;
+                    ScrollLyricToCenter(_isPortrait ? PortraitLyricsView : LandscapeLyricsView, anchor);
                 }, DispatcherPriority.Loaded);
                 return;
             }
 
-            if (e.PropertyName != nameof(LyricsViewModel.CurrentLyricIndex)) return;
+            if (e.PropertyName != nameof(LyricsViewModel.ScrollAnchorIndex)) return;
 
             ScrollLyricToCenter(LandscapeLyricsView, index);
             ScrollLyricToCenter(PortraitLyricsView, index);
@@ -607,7 +608,7 @@ namespace WpfMusicPlayer
                 {
                     ScrollLyricToCenter(
                         _isPortrait ? PortraitLyricsView : LandscapeLyricsView,
-                        ViewModel.Lyrics.CurrentLyricIndex);
+                        ViewModel.Lyrics.ScrollAnchorIndex);
                 }, DispatcherPriority.Loaded);
             };
             incoming.BeginAnimation(OpacityProperty, fadeIn);
@@ -736,7 +737,7 @@ namespace WpfMusicPlayer
             {
                 ScrollLyricToCenter(
                     _isPortrait ? PortraitLyricsView : LandscapeLyricsView,
-                    ViewModel.Lyrics.CurrentLyricIndex);
+                    ViewModel.Lyrics.ScrollAnchorIndex);
             }, DispatcherPriority.Loaded);
         }
 
